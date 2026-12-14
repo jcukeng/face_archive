@@ -432,3 +432,8 @@ class Repository:
         out["active_identities"] = int(self._conn.execute(
             "SELECT COUNT(*) FROM identities WHERE status='active'").fetchone()[0])
         return out
+
+    def source_kind_map(self) -> dict[int, str]:
+        """Map source_id -> kind name (for ThresholdResolver)."""
+        rows = self._conn.execute("SELECT id, kind FROM sources").fetchall()
+        return {int(r["id"]): r["kind"] for r in rows}

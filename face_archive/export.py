@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -20,16 +21,33 @@ from face_archive.util import l2_normalize
 log = logging.getLogger(__name__)
 
 
+def _clean_dir(dir_path: Path) -> None:
+    """Remove directory contents entirely and recreate an empty directory.
+
+    Komentar: применяется только к настроенным выходным каталогам
+    (embeddings_dir / links_dir). В режиме пересборки артефакты устаревших
+    прогонов удаляются, чтобы не копились файлы несуществующих более identity
+    и не ломались внешние ссылки на них.
+    """
+    if dir_path.exists():
+        shutil.rmtree(dir_path)
+    dir_path.mkdir(parents=True, exist_ok=True)
+
+
 class VectorExporter:
     """Write embeddings/identity_<id>.npy + manifest.json (+ optional bulk)."""
 
-    def __init__(self, repo: Repository, cfg: AppConfig) -> None:
+    def __init__(self, repo: Repository, cfg: AppConfig, clean: bool = False) -> None:
         self._repo = repo
         self._cfg = cfg
+        self._clean = clean
 
     def run(self) -> dict[str, int]:
-        out_dir = Path(self._cfg.export.embeddings_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(self._cfg.output.embeddings_dir)
+        if self._clean:
+            _clean_dir(out_dir)
+        else:
+            out_dir.mkdir(parents=True, exist_ok=True)
         identities = self._repo.active_identities()
         manifest = []
         bulk_vecs, bulk_ids = [], []
@@ -51,12 +69,13 @@ class VectorExporter:
                 "anchor_face_id": ident.anchor_face_id,
                 "confidence": ident.confidence,
             })
-            if self._cfg.export.bulk:
+            if self._cfg.output.bulk:
                 bulk_vecs.append(vec)
                 bulk_ids.append(ident.id)
-        Path(self._cfg.export.manifest).write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-        if self._cfg.export.bulk and bulk_vecs:
+        manifest_path = Path(self._cfg.output.manifest)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        if self._cfg.output.bulk and bulk_vecs:
             np.save(out_dir / "embeddings.npy", np.stack(bulk_vecs).astype(np.float32))
             (out_dir / "ids.json").write_text(json.dumps(bulk_ids), encoding="utf-8")
         stats = {"identities_exported": len(identities)}
@@ -67,13 +86,17 @@ class VectorExporter:
 class SymlinkExporter:
     """Debug view: symlink whole files into per-identity folders (idempotent)."""
 
-    def __init__(self, repo: Repository, cfg: AppConfig) -> None:
+    def __init__(self, repo: Repository, cfg: AppConfig, clean: bool = False) -> None:
         self._repo = repo
         self._cfg = cfg
+        self._clean = clean
 
     def run(self) -> dict[str, int]:
-        base = Path(self._cfg.export.links_dir)
-        base.mkdir(parents=True, exist_ok=True)
+        base = Path(self._cfg.output.links_dir)
+        if self._clean:
+            _clean_dir(base)
+        else:
+            base.mkdir(parents=True, exist_ok=True)
         created = 0
         for ident in self._repo.active_identities():
             folder_name = ident.label or f"person_{ident.id}"
@@ -81,7 +104,6 @@ class SymlinkExporter:
             folder.mkdir(parents=True, exist_ok=True)
             for file_id, path in self._repo.files_for_identity(ident.id):
                 src = Path(path).resolve()
-                # префикс file_id гарантирует уникальность при коллизиях basename
                 link = folder / f"{file_id}_{src.name}"
                 if link.is_symlink() or link.exists():
                     if link.is_symlink() and os.readlink(link) == str(src):

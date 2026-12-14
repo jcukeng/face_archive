@@ -56,12 +56,10 @@ class Thresholds:
 
 
 @dataclass(frozen=True, slots=True)
-class SourceProfile:
-    """Resolved per-source configuration."""
+class KindProfile:
+    """Resolved per-kind (data typology) configuration: thresholds + quality gates."""
 
-    source_id: int
-    root: str
-    kind: str
+    name: str
     thresholds: Thresholds
     floor: Gate
     enroll: Gate
@@ -150,6 +148,7 @@ class AssignmentStats:
 
     assigned: int = 0
     promoted: int = 0
+    singletons: int = 0
     pending: int = 0
     deferred: int = 0
     rejected: int = 0

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from face_archive.models import FaceRow, Gate, QualityTier, SourceProfile
+from face_archive.models import FaceRow, Gate, KindProfile, QualityTier
 
 
 class QualityGate:
     """Evaluate per-component min-gates. Monotone: UPDATE implies ENROLL implies FLOOR."""
 
-    def __init__(self, profile: SourceProfile) -> None:
+    def __init__(self, profile: KindProfile) -> None:
         self._floor = profile.floor
         self._enroll = profile.enroll
         self._update = profile.update

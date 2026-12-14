@@ -1,14 +1,27 @@
-"""Configuration loading, validation, and per-source threshold resolution (Strategy)."""
+"""Configuration loading, validation, and per-kind threshold resolution.
+
+Design contract:
+  * Config stores only rarely-changing POLICY: engine, ANN, calibration,
+    quality gates, per-kind thresholds, and the output layout.
+  * Per-run inputs (data directory, kind) are CLI arguments, not config.
+  * Every output artifact path is resolved relative to [output].base.
+  * The database path is deliberately kept OUTSIDE the cleanable output tree.
+"""
 
 from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from face_archive.errors import ConfigError
-from face_archive.models import Gate, SourceProfile, Thresholds
+from face_archive.models import Gate, KindProfile, Thresholds
+
+# Разумные дефолты ворот качества; используются, если [quality] что-то пропустил.
+_DEFAULT_FLOOR = {"det_score": 0.60, "size_px": 50, "sharpness": 0.0, "yaw_deg": 180.0}
+_DEFAULT_ENROLL = {"det_score": 0.80, "size_px": 100, "sharpness": 60.0, "yaw_deg": 30.0}
+_DEFAULT_UPDATE = {"det_score": 0.85, "size_px": 120, "sharpness": 90.0, "yaw_deg": 25.0}
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +35,7 @@ class EngineConfig:
 
 @dataclass(frozen=True, slots=True)
 class AssignmentConfig:
+    min_samples: int = 1
     candidate_k: int = 16
     exemplars_k: int = 8
     ann_capacity: int = 200000
@@ -38,22 +52,24 @@ class CalibrationConfig:
     quantile: float = 0.999
     min_samples: int = 2000
     margin: float = 0.05
-    output: str = "./calibration_suggestions.json"
 
 
 @dataclass(frozen=True, slots=True)
-class ExportConfig:
-    embeddings_dir: str = "./embeddings"
-    manifest: str = "./embeddings/manifest.json"
+class OutputConfig:
+    """Absolute artifact paths, already resolved from [output].base."""
+
+    embeddings_dir: str
+    links_dir: str
+    manifest: str
+    calibration: str
     bulk: bool = False
-    links_dir: str = "./grouped"
 
 
 @dataclass(frozen=True, slots=True)
-class SourceSpec:
-    root: str
-    kind: str
-    overrides: dict[str, Any]
+class QualityGates:
+    floor: Gate
+    enroll: Gate
+    update: Gate
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,21 +78,26 @@ class AppConfig:
     engine: EngineConfig
     assignment: AssignmentConfig
     calibration: CalibrationConfig
-    export: ExportConfig
-    defaults: dict[str, Any]
-    sources: tuple[SourceSpec, ...]
+    output: OutputConfig
+    quality: QualityGates
+    kinds: tuple[KindProfile, ...]
 
 
-def _gate(d: dict[str, Any]) -> Gate:
+def _gate_from(d: dict[str, Any] | None, defaults: dict[str, float]) -> Gate:
+    """Build a Gate, filling missing components from defaults."""
+    merged = {**defaults, **(d or {})}
     return Gate(
-        det_score=float(d.get("det_score", 0.6)),
-        size_px=float(d.get("size_px", 50)),
-        sharpness=float(d.get("sharpness", 0.0)),
-        yaw_deg=float(d.get("yaw_deg", 180.0)),
+        det_score=float(merged["det_score"]),
+        size_px=float(merged["size_px"]),
+        sharpness=float(merged["sharpness"]),
+        yaw_deg=float(merged["yaw_deg"]),
     )
 
 
-def _thresholds(d: dict[str, Any]) -> Thresholds:
+def _thresholds_from(d: dict[str, Any]) -> Thresholds:
+    for key in ("T_match", "T_update", "T_merge", "T_distinct"):
+        if key not in d:
+            raise ConfigError(f"[[kinds]] entry '{d.get('name', '?')}' missing {key}")
     return Thresholds(
         t_match=float(d["T_match"]),
         t_match_lowq=float(d.get("T_match_lowq", d["T_match"] + 0.04)),
@@ -94,26 +115,20 @@ def load_config(path: str | Path) -> AppConfig:
     with p.open("rb") as fh:
         raw = tomllib.load(fh)
 
-    db = raw.get("database", {})
-    eng = raw.get("engine", {})
-    asg = raw.get("assignment", {})
-    cal = raw.get("calibration", {})
-    exp = raw.get("export", {})
-    defaults = raw.get("defaults")
-    if not defaults:
-        raise ConfigError("[defaults] profile is required")
-    for key in ("T_match", "T_update", "T_merge", "T_distinct"):
-        if key not in defaults:
-            raise ConfigError(f"[defaults] missing {key}")
+    db_path = str(Path(raw.get("database", {}).get("path", "./face_archive.db")).expanduser().resolve())
 
+    eng = raw.get("engine", {})
     engine = EngineConfig(
         model_name=str(eng.get("model_name", "buffalo_l")),
         device_id=int(eng.get("device_id", 0)),
-        det_size=tuple(eng.get("det_size", (640, 640))),
+        det_size=tuple(int(v) for v in eng.get("det_size", (640, 640))),
         reader_workers=int(eng.get("reader_workers", 8)),
         batch_files=int(eng.get("batch_files", 200)),
     )
+
+    asg = raw.get("assignment", {})
     assignment = AssignmentConfig(
+        min_samples=int(asg.get("min_samples", 1)),
         candidate_k=int(asg.get("candidate_k", 16)),
         exemplars_k=int(asg.get("exemplars_k", 8)),
         ann_capacity=int(asg.get("ann_capacity", 200000)),
@@ -124,90 +139,99 @@ def load_config(path: str | Path) -> AppConfig:
         merge_candidate_k=int(asg.get("merge_candidate_k", 16)),
         max_pairs_per_file=int(asg.get("max_pairs_per_file", 200)),
     )
+
+    cal = raw.get("calibration", {})
     calibration = CalibrationConfig(
         quantile=float(cal.get("quantile", 0.999)),
         min_samples=int(cal.get("min_samples", 2000)),
         margin=float(cal.get("margin", 0.05)),
-        output=str(cal.get("output", "./calibration_suggestions.json")),
-    )
-    export = ExportConfig(
-        embeddings_dir=str(exp.get("embeddings_dir", "./embeddings")),
-        manifest=str(exp.get("manifest", "./embeddings/manifest.json")),
-        bulk=bool(exp.get("bulk", False)),
-        links_dir=str(exp.get("links_dir", "./grouped")),
     )
 
-    sources: list[SourceSpec] = []
-    for s in raw.get("sources", []):
-        root = s.get("root")
-        if not root:
-            raise ConfigError("[[sources]] entry missing root")
-        kind = str(s.get("kind", defaults.get("kind", "real")))
-        overrides = {k: v for k, v in s.items() if k not in ("root", "kind")}
-        sources.append(SourceSpec(root=str(root), kind=kind, overrides=overrides))
-    if not sources:
-        raise ConfigError("At least one [[sources]] root is required")
-
-    cfg = AppConfig(
-        db_path=str(db.get("path", "./face_archive.db")),
-        engine=engine,
-        assignment=assignment,
-        calibration=calibration,
-        export=export,
-        defaults=dict(defaults),
-        sources=tuple(sources),
+    # Все пути артефактов — относительные от [output].base, разрешаются сразу.
+    out = raw.get("output", {})
+    base = Path(str(out.get("base", "./output"))).expanduser().resolve()
+    output = OutputConfig(
+        embeddings_dir=str(base / out.get("embeddings", "embeddings")),
+        links_dir=str(base / out.get("links", "grouped")),
+        manifest=str(base / out.get("manifest", "embeddings/manifest.json")),
+        calibration=str(base / out.get("calibration", "calibration_suggestions.json")),
+        bulk=bool(out.get("bulk", False)),
     )
+
+    q = raw.get("quality", {})
+    quality = QualityGates(
+        floor=_gate_from(q.get("floor"), _DEFAULT_FLOOR),
+        enroll=_gate_from(q.get("enroll"), _DEFAULT_ENROLL),
+        update=_gate_from(q.get("update"), _DEFAULT_UPDATE),
+    )
+
+    kinds: list[KindProfile] = []
+    seen_names: set[str] = set()
+    for entry in raw.get("kinds", []):
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            raise ConfigError("[[kinds]] entry missing 'name'")
+        if name in seen_names:
+            raise ConfigError(f"Duplicate [[kinds]] name: {name}")
+        seen_names.add(name)
+        thresholds = _thresholds_from(entry)
+        # ворота профиля: глобальные, с опциональным переопределением в [[kinds]]
+        floor = _gate_from(entry.get("floor"), _gate_dict(quality.floor))
+        enroll = _gate_from(entry.get("enroll"), _gate_dict(quality.enroll))
+        update = _gate_from(entry.get("update"), _gate_dict(quality.update))
+        kinds.append(KindProfile(name=name, thresholds=thresholds,
+                                 floor=floor, enroll=enroll, update=update))
+    if not kinds:
+        raise ConfigError("At least one [[kinds]] profile is required")
+
+    cfg = AppConfig(db_path=db_path, engine=engine, assignment=assignment,
+                    calibration=calibration, output=output, quality=quality,
+                    kinds=tuple(kinds))
     _validate(cfg)
     return cfg
 
 
-def _validate(cfg: AppConfig) -> None:
-    """Ensure monotone gates and sane threshold ordering."""
-    d = cfg.defaults
-    floor, enroll, update = _gate(d["floor"]), _gate(d["enroll"]), _gate(d["update"])
+def _gate_dict(gate: Gate) -> dict[str, float]:
+    return {"det_score": gate.det_score, "size_px": gate.size_px,
+            "sharpness": gate.sharpness, "yaw_deg": gate.yaw_deg}
+
+
+def _monotone(floor: Gate, enroll: Gate, update: Gate, ctx: str) -> None:
     if not (floor.det_score <= enroll.det_score <= update.det_score):
-        raise ConfigError("det_score gates must be monotone: floor <= enroll <= update")
+        raise ConfigError(f"{ctx}: det_score gates must be monotone floor<=enroll<=update")
     if not (floor.size_px <= enroll.size_px <= update.size_px):
-        raise ConfigError("size_px gates must be monotone: floor <= enroll <= update")
-    th = _thresholds(d)
-    if not (th.t_match <= th.t_update):
-        raise ConfigError("Require T_match <= T_update (hysteresis)")
-    if not (0.0 < th.t_distinct < 1.0):
-        raise ConfigError("T_distinct must be in (0,1)")
+        raise ConfigError(f"{ctx}: size_px gates must be monotone floor<=enroll<=update")
+
+
+def _validate(cfg: AppConfig) -> None:
+    if cfg.assignment.min_samples not in (1, 2):
+        raise ConfigError("assignment.min_samples must be 1 (instant) or 2 (quarantine)")
+    _monotone(cfg.quality.floor, cfg.quality.enroll, cfg.quality.update, "quality")
+    for kind in cfg.kinds:
+        th = kind.thresholds
+        if not (th.t_match <= th.t_update):
+            raise ConfigError(f"kinds[{kind.name}]: require T_match <= T_update (hysteresis)")
+        if not (th.t_match <= th.t_match_lowq):
+            raise ConfigError(f"kinds[{kind.name}]: require T_match <= T_match_lowq")
+        if not (0.0 < th.t_distinct < 1.0):
+            raise ConfigError(f"kinds[{kind.name}]: T_distinct must be in (0,1)")
+        _monotone(kind.floor, kind.enroll, kind.update, f"kinds[{kind.name}]")
 
 
 class ThresholdResolver:
-    """Strategy: resolve thresholds/gates per source_id; cross-source merge = max."""
+    """Strategy: resolve thresholds/gates by kind name; cross-source merge = max."""
 
-    def __init__(self, cfg: AppConfig, source_ids: dict[str, int]) -> None:
-        self._profiles: dict[int, SourceProfile] = {}
-        base_th = _thresholds(cfg.defaults)
-        base_floor = _gate(cfg.defaults["floor"])
-        base_enroll = _gate(cfg.defaults["enroll"])
-        base_update = _gate(cfg.defaults["update"])
-        for spec in cfg.sources:
-            sid = source_ids[spec.root]
-            merged = dict(cfg.defaults)
-            merged.update(spec.overrides)
-            th = _thresholds(merged)
-            self._profiles[sid] = SourceProfile(
-                source_id=sid,
-                root=spec.root,
-                kind=spec.kind,
-                thresholds=th,
-                floor=_gate(merged.get("floor", {})) if "floor" in merged else base_floor,
-                enroll=_gate(merged.get("enroll", {})) if "enroll" in merged else base_enroll,
-                update=_gate(merged.get("update", {})) if "update" in merged else base_update,
-            )
-        self._base_th = base_th
+    def __init__(self, cfg: AppConfig, source_kind: dict[int, str]) -> None:
+        self._profiles = {k.name: k for k in cfg.kinds}
+        self._by_source = {sid: self._profiles[name] for sid, name in source_kind.items()}
 
-    def profile(self, source_id: int) -> SourceProfile:
-        return self._profiles[source_id]
+    def profile(self, source_id: int) -> KindProfile:
+        return self._by_source[source_id]
 
     def thresholds(self, source_id: int) -> Thresholds:
-        return self._profiles[source_id].thresholds
+        return self._by_source[source_id].thresholds
 
     def cross_source_t_merge(self, sources_a: tuple[int, ...], sources_b: tuple[int, ...]) -> float:
         """Conservative cross-source merge threshold = max over involved profiles."""
         involved = set(sources_a) | set(sources_b)
-        return max(self._profiles[s].thresholds.t_merge for s in involved)
+        return max(self._by_source[s].thresholds.t_merge for s in involved)

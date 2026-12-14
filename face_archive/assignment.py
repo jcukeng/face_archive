@@ -150,8 +150,11 @@ class AssignmentPipeline:
                 self._update_identity(ident_id, face, sim)
                 continue
 
-            # ENROLL: только quality-passing; карантин требует второго совпадения
+            # ENROLL: только quality-passing; режим регистрации задаётся min_samples
             if tier in (QualityTier.ENROLL, QualityTier.UPDATE):
+                if self._cfg.assignment.min_samples == 1:
+                    self._register_singleton(face)
+                    continue
                 th = self._resolver.thresholds(face.source_id)
                 pend = self._pending_index.query(face.embedding, 1)
                 if pend and pend[0][1] >= th.t_match:
@@ -185,3 +188,23 @@ class AssignmentPipeline:
         self._repo.add_audit("deferred", f"assigned={assigned}")
         log.info("Deferred pass: assigned=%d", assigned)
         return assigned
+
+    def _register_singleton(self, face: FaceRow) -> int:
+        """Register a quality-passing unmatched face as its own identity (min_samples=1).
+
+        Komentar: для датасетов с преобладанием уникальных лиц карантин подавлял
+        бы почти весь выход; quality-gates уже отсекают мусор, поэтому одиночку
+        можно регистрировать сразу без риска фантомов.
+        """
+        ident_id = self._repo.create_identity(
+            centroid=face.embedding,
+            anchor_face_id=face.id,
+            sources=(face.source_id,),
+            n_faces=1,
+        )
+        self._repo.add_exemplar(ident_id, face.id, face.embedding, face.quality_score)
+        self._repo.set_face(face.id, ident_id, FaceStatus.ASSIGNED)
+        self._index.upsert(ident_id, face.embedding)
+        self.stats.assigned += 1
+        self.stats.singletons += 1
+        return ident_id

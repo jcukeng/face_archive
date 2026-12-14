@@ -1,7 +1,8 @@
 """CLI + dependency Factory + phase orchestration.
 
-Commands: extract | calibrate | assign | export | links | all.
-`assign` runs the full Phase B: main -> cooccurrence -> merge -> deferred -> cooccurrence.
+Config holds policy; per-run data (directory, kind) are CLI arguments:
+  extract / all require --path (repeatable) and --kind.
+  calibrate / assign / export / links operate on the database and need no path.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from face_archive.assignment import AssignmentPipeline
 from face_archive.config import AppConfig, ThresholdResolver, load_config
 from face_archive.database import Repository
 from face_archive.engine import InsightFaceEngine
-from face_archive.errors import FaceArchiveError
+from face_archive.errors import ConfigError, FaceArchiveError
 from face_archive.export import SymlinkExporter, VectorExporter
 from face_archive.extraction import ExtractionPipeline
 from face_archive.merging import MergePipeline
@@ -32,8 +33,17 @@ def _setup_logging(level: str) -> None:
     )
 
 
-def _build_sources(repo: Repository, cfg: AppConfig) -> dict[str, int]:
-    return {spec.root: repo.upsert_source(spec.root, spec.kind) for spec in cfg.sources}
+def _known_kinds(cfg: AppConfig) -> set[str]:
+    return {k.name for k in cfg.kinds}
+
+
+def _validate_kind(cfg: AppConfig, kind: str) -> None:
+    if kind not in _known_kinds(cfg):
+        raise ConfigError(f"Unknown kind '{kind}'. Available: {sorted(_known_kinds(cfg))}")
+
+
+def _resolver(repo: Repository, cfg: AppConfig) -> ThresholdResolver:
+    return ThresholdResolver(cfg, repo.source_kind_map())
 
 
 def _build_index(cfg: AppConfig, capacity: int | None = None) -> HnswIndex:
@@ -42,16 +52,16 @@ def _build_index(cfg: AppConfig, capacity: int | None = None) -> HnswIndex:
                      m=a.ann_M, ef_construction=a.ann_ef_construction)
 
 
-def _resolver(repo: Repository, cfg: AppConfig) -> ThresholdResolver:
-    return ThresholdResolver(cfg, _build_sources(repo, cfg))
-
-
 def cmd_extract(cfg: AppConfig, args: argparse.Namespace) -> None:
+    _validate_kind(cfg, args.kind)
+    paths = [str(Path(p).expanduser().resolve()) for p in (args.path or [])]
+    if not paths:
+        raise ConfigError("--path is required for extract")
     repo = Repository(cfg.db_path)
     try:
-        source_ids = _build_sources(repo, cfg)
+        targets = [(p, repo.upsert_source(p, args.kind)) for p in paths]
         engine = InsightFaceEngine(cfg.engine.model_name, cfg.engine.device_id, cfg.engine.det_size)
-        stats = ExtractionPipeline(repo, engine, cfg, source_ids).run()
+        stats = ExtractionPipeline(repo, engine, cfg).run(targets)
         log.info("Extract done: %s | db=%s", stats, repo.counts())
     finally:
         repo.close()
@@ -61,8 +71,8 @@ def cmd_calibrate(cfg: AppConfig, args: argparse.Namespace) -> None:
     repo = Repository(cfg.db_path)
     try:
         suggestions = Calibrator(repo, _resolver(repo, cfg), cfg).run()
-        for root, entry in suggestions.items():
-            log.info("  %s: %s", root, entry)
+        for kind, entry in suggestions.items():
+            log.info("  %s: %s", kind, entry)
     finally:
         repo.close()
 
@@ -87,7 +97,7 @@ def cmd_assign(cfg: AppConfig, args: argparse.Namespace) -> None:
 def cmd_export(cfg: AppConfig, args: argparse.Namespace) -> None:
     repo = Repository(cfg.db_path)
     try:
-        VectorExporter(repo, cfg).run()
+        VectorExporter(repo, cfg, clean=getattr(args, "clean", False)).run()
     finally:
         repo.close()
 
@@ -95,7 +105,7 @@ def cmd_export(cfg: AppConfig, args: argparse.Namespace) -> None:
 def cmd_links(cfg: AppConfig, args: argparse.Namespace) -> None:
     repo = Repository(cfg.db_path)
     try:
-        SymlinkExporter(repo, cfg).run()
+        SymlinkExporter(repo, cfg, clean=getattr(args, "clean", False)).run()
     finally:
         repo.close()
 
@@ -109,18 +119,37 @@ def cmd_all(cfg: AppConfig, args: argparse.Namespace) -> None:
     cmd_links(cfg, args)
 
 
+def _add_data_args(p: argparse.ArgumentParser) -> None:
+    """Per-run inputs: one or more directories of a single kind."""
+    p.add_argument("--path", action="append", default=None,
+                   help="Input directory (repeatable; roots must be disjoint)")
+    p.add_argument("--kind", default=None, help="Kind name defined in [[kinds]]")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="face_archive", description=__doc__)
     parser.add_argument("--config", required=True, help="Path to TOML config")
     parser.add_argument("--log-level", default="INFO")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("extract", help="Phase A: detect+embed all faces into SQLite (resumable)")
-    sub.add_parser("calibrate", help="Suggest per-source thresholds from co-occurrence negatives")
+
+    p_extract = sub.add_parser("extract", help="Phase A: detect+embed --path into SQLite")
+    _add_data_args(p_extract)
+    sub.add_parser("calibrate", help="Suggest per-kind thresholds from co-occurrence negatives")
     sub.add_parser("assign", help="Phase B: main + cooccurrence + merge + deferred")
-    sub.add_parser("export", help="Export per-identity .npy vectors + manifest")
-    sub.add_parser("links", help="Debug symlinks of whole files per identity")
+
+    p_export = sub.add_parser("export", help="Export per-identity .npy vectors + manifest")
+    p_export.add_argument("--clean", action="store_true",
+                          help="Delete embeddings_dir before writing (rebuild mode)")
+    p_links = sub.add_parser("links", help="Debug symlinks of whole files per identity")
+    p_links.add_argument("--clean", action="store_true",
+                         help="Delete links_dir before writing (rebuild mode)")
+
     p_all = sub.add_parser("all", help="extract -> calibrate -> assign -> export -> links")
+    _add_data_args(p_all)
     p_all.add_argument("--no-calibrate", action="store_true")
+    p_all.add_argument("--clean", action="store_true",
+                       help="Delete export/links output dirs before writing")
+
     args = parser.parse_args(argv)
     _setup_logging(args.log_level)
 

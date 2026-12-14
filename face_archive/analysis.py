@@ -87,7 +87,7 @@ class CooccurrenceBuilder:
 
 
 class Calibrator:
-    """Suggest T_merge/T_match per source from low-sim co-occurrence negatives."""
+    """Suggest T_merge/T_match per KIND from low-sim co-occurrence negatives."""
 
     def __init__(self, repo: Repository, resolver: ThresholdResolver, cfg: AppConfig) -> None:
         self._repo = repo
@@ -114,7 +114,7 @@ class Calibrator:
         margin = self._cfg.calibration.margin
         for sid, sims in per_source.items():
             profile = self._resolver.profile(sid)
-            entry: dict = {"kind": profile.kind, "n_samples": len(sims)}
+            entry: dict = {"kind": profile.name, "n_samples": len(sims)}
             if len(sims) >= self._cfg.calibration.min_samples:
                 t_merge = float(np.quantile(np.asarray(sims, dtype=np.float32), q))
                 t_merge = float(np.clip(t_merge, 0.0, 1.0))
@@ -123,9 +123,9 @@ class Calibrator:
                 entry["quantile"] = q
             else:
                 entry["note"] = "insufficient samples; keep profile defaults"
-            suggestions[profile.root] = entry
+            suggestions[profile.name] = entry
 
-        out = Path(self._cfg.calibration.output)
+        out = Path(self._cfg.output.calibration)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(suggestions, indent=2, ensure_ascii=False), encoding="utf-8")
         self._repo.add_audit("calibration", json.dumps(suggestions, ensure_ascii=False))
