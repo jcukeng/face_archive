@@ -379,14 +379,24 @@ class Repository:
         return r is not None
 
     def cannot_link_between_groups(self, g1: Sequence[int], g2: Sequence[int]) -> bool:
+        """Check any cannot_link pair across two identity groups (both orientations).
+
+        Komentar: cannot_link хранится канонически (a < b), но группы могут
+        пересекаться с любой стороной пары, поэтому проверяем обе ориентации.
+        Плейсхолдеры ph1/ph2 встречаются дважды (ветка OR) — параметры обязаны
+        повторяться в том же порядке: g1, g2, g2, g1.
+        """
         if not g1 or not g2:
             return False
         ph1 = ",".join("?" * len(g1))
         ph2 = ",".join("?" * len(g2))
-        r = self._conn.execute(
-            f"SELECT 1 FROM cannot_link WHERE (a IN ({ph1}) AND b IN ({ph2})) "
-            f"OR (a IN ({ph2}) AND b IN ({ph1})) LIMIT 1", (*g1, *g2)
-        ).fetchone()
+        sql = (
+            f"SELECT 1 FROM cannot_link "
+            f"WHERE (a IN ({ph1}) AND b IN ({ph2})) "
+            f"OR (a IN ({ph2}) AND b IN ({ph1})) LIMIT 1"
+        )
+        params = (*g1, *g2, *g2, *g1)
+        r = self._conn.execute(sql, params).fetchone()
         return r is not None
 
     def add_negative(self, source_id: int, sim: float) -> None:
