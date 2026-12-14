@@ -1,0 +1,23 @@
+face_archive_project/
+├── requirements.txt
+├── config.example.toml
+├── face_archive/
+│   ├── __init__.py
+│   ├── __main__.py
+│   ├── errors.py
+│   ├── models.py
+│   ├── util.py
+│   ├── config.py
+│   ├── quality.py
+│   ├── database.py
+│   ├── engine.py
+│   ├── ann.py
+│   ├── extraction.py
+│   ├── assignment.py
+│   ├── merging.py
+│   ├── analysis.py
+│   ├── export.py
+│   └── cli.py
+└── comfyui_nodes/
+    └── face_archive_loader/
+        └── __init__.py

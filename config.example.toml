@@ -1,0 +1,81 @@
+# Face Archive configuration.
+# Пороги — стартовые, per-source. Калибровка: python -m face_archive calibrate.
+
+[database]
+path = "./face_archive.db"
+
+[engine]
+model_name = "buffalo_l"
+device_id = 0                 # -1 => CPU
+det_size = [640, 640]
+reader_workers = 8            # CPU-декодирование JPEG
+batch_files = 200             # размер транзакции фазы A
+
+[assignment]
+candidate_k = 16              # top-k ANN кандидатов для точного re-score
+exemplars_k = 8               # эталонов на идентичность
+ann_capacity = 200000
+ann_ef = 64
+ann_M = 16
+ann_ef_construction = 200
+merge_passes = 3
+merge_candidate_k = 16
+max_pairs_per_file = 200      # предохранитель для crowd-фото
+
+[calibration]
+quantile = 0.999              # целевой FAR на low-sim негативах
+min_samples = 2000
+margin = 0.05                 # T_match = T_merge - margin
+output = "./calibration_suggestions.json"
+
+[export]
+embeddings_dir = "./embeddings"
+manifest = "./embeddings/manifest.json"
+bulk = false                  # дополнительно embeddings.npy (M,512) + ids.json
+links_dir = "./grouped"       # debug-симлинки целых файлов
+
+# Профиль по умолчанию (наследуется источниками).
+[defaults]
+kind = "real"
+T_match = 0.45
+T_match_lowq = 0.52
+T_update = 0.55
+T_merge = 0.50
+T_distinct = 0.58
+
+[defaults.floor]
+det_score = 0.60
+size_px = 50
+
+[defaults.enroll]
+det_score = 0.80
+size_px = 100
+sharpness = 60.0
+yaw_deg = 30.0
+
+[defaults.update]
+det_score = 0.85
+size_px = 120
+sharpness = 90.0
+yaw_deg = 25.0
+
+# Источники: root рекурсивно, kind наследует профиль, overrides точечные.
+[[sources]]
+root = "/data/ComfyUI/output"
+kind = "generated"
+T_match = 0.76
+T_match_lowq = 0.80
+T_update = 0.82
+T_merge = 0.80
+T_distinct = 0.70
+
+[[sources]]
+root = "/data/family_archive"
+kind = "real"
+
+[[sources]]
+root = "/data/processed"
+kind = "processed"
+T_match = 0.50
+T_update = 0.58
+T_merge = 0.55
