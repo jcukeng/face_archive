@@ -1,0 +1,139 @@
+# =============================================================================
+# face_archive — POLICY configuration (things that change rarely).
+# Per-run inputs (input directory and its kind) are passed via CLI:
+#   python -m face_archive --config config.toml extract --path=<dir> --kind=real
+# All artifact paths under [output] are relative to [output].base.
+# The database ([database].path) is deliberately kept OUTSIDE output/ and is
+# never wiped by --clean.
+# =============================================================================
+
+[database]
+# Path to the SQLite database. This is STATE (faces, vectors, gallery), not an
+# artifact: the database survives gallery rebuilds and is NEVER deleted by --clean.
+# A relative path is resolved from the current working directory.
+path = "./face_archive.db"
+
+[engine]
+# InsightFace model name. buffalo_l = detector + recognizer (512-d embedding),
+# the best quality/speed trade-off. Do not change without a reason.
+model_name = "buffalo_l"
+# GPU used for inference: 0 = first GPU, 1 = second, -1 = CPU.
+# The intended audience runs a single GPU with >= 12 GB VRAM, hence default 0.
+device_id = 0
+# Resolution the frame is resized to before detection.
+# 640 balances speed and recall. Use 1024 if you have many small faces;
+# detection becomes noticeably slower.
+det_size = [640, 640]
+# Number of CPU threads decoding JPEG (cv2 releases the GIL, so threads help).
+# A value around the number of physical cores is sensible; too many will not
+# speed things up and will only queue more work for the GPU.
+reader_workers = 8
+# How many files to process per transaction/batch in Phase A.
+# Larger = fewer commits but higher peak memory; smaller = safer on crash.
+batch_files = 200
+
+[assignment]
+# Number of matches required before an identity is born:
+#   1 = every quality-passing singleton becomes its own identity immediately
+#       (mode for datasets dominated by UNIQUE faces, e.g. generations);
+#   2 = quarantine: an identity is created only after a SECOND match
+#       (guards against phantoms; faces seen once stay in pending and are not
+#       exported). Only 1 or 2 are valid.
+min_samples = 1
+# How many nearest centroids to pull from the ANN index for exact re-scoring
+# against exemplars. 16 balances recall and speed; raising it improves recall
+# at the cost of time.
+candidate_k = 16
+# Number of exemplars (diverse vectors) kept per identity. Exemplars capture
+# pose/age/lighting that the centroid averages out. 8 is enough.
+exemplars_k = 8
+# Initial capacity of the ANN index (expected number of identities).
+# The index resizes itself; set this near the expected maximum.
+ann_capacity = 200000
+# ef at search time: higher = more accurate but slower. 64 is a practical default.
+ann_ef = 64
+# M — connectivity of the HNSW graph at build time. 16 is a standard value.
+ann_M = 16
+# ef at build time: higher = better graph quality, slower build. 200 is fine.
+ann_ef_construction = 200
+# Maximum number of merge iterations in the merge pass. 3 is enough to converge.
+merge_passes = 3
+# How many neighbours to consider per identity when searching merge candidates.
+merge_candidate_k = 16
+# Safety cap for crowd photos: maximum face pairs per file for cannot-links.
+# Files with more faces are skipped so we do not build O(k^2) pairs.
+max_pairs_per_file = 200
+
+[calibration]
+# Target FAR on low-similarity negatives: the 0.999 quantile => false merge <= 0.1%.
+quantile = 0.999
+# Minimum number of negative pairs for a stable quantile estimate.
+# Do NOT confuse with assignment.min_samples: this counts PAIRS, not identity matches.
+# If fewer pairs are available, calibration suggests keeping the profile defaults.
+min_samples = 2000
+# Margin used when deriving the match threshold from the merge threshold:
+#   T_match = T_merge - margin.
+margin = 0.05
+
+[output]
+# Root for ALL regenerated artifacts. --clean wipes only its contents
+# (it never touches the database). Relative paths resolve from the working directory.
+base = "./output"
+# Directory of per-identity vectors: <base>/embeddings/identity_<id>.npy
+embeddings = "embeddings"
+# Directory of debug symlinks grouped by identity: <base>/grouped/
+links = "grouped"
+# Manifest of exported vectors (metadata for each identity).
+manifest = "embeddings/manifest.json"
+# Where calibration writes its per-kind threshold suggestions.
+calibration = "calibration_suggestions.json"
+# Additionally write a single array of all vectors:
+#   <base>/embeddings/embeddings.npy (M,512) + ids.json. Rarely needed.
+bulk = false
+
+# -----------------------------------------------------------------------------
+# Quality gates (global). They describe DETECTION QUALITY, not identity
+# statistics. A [[kinds]] profile may override any of the three gates.
+# The sharpness threshold (variance of the Laplacian on the crop) depends on
+# resolution, so recalibrate it when the data type changes.
+# The hierarchy is monotone: update is stricter than enroll, enroll than floor.
+# -----------------------------------------------------------------------------
+[quality]
+# Below floor a face is rejected and takes no part in matching.
+floor  = { det_score = 0.60, size_px = 50 }
+# Minimum for a face to be allowed to CREATE an identity (to become an anchor).
+enroll = { det_score = 0.80, size_px = 100, sharpness = 60.0, yaw_deg = 30.0 }
+# Minimum for a face to be allowed to UPDATE an identity template (centroid/exemplars).
+update = { det_score = 0.85, size_px = 120, sharpness = 90.0, yaw_deg = 25.0 }
+
+# -----------------------------------------------------------------------------
+# Data kinds (threshold profiles). Each profile is self-contained.
+#
+# About the thresholds (all are cosine SIMILARITY, 1.0 = identical; higher = stricter):
+#   T_match       - threshold for assigning a face to an identity. Lower => more
+#                   merges, higher => more fragmentation.
+#   T_match_lowq  - threshold for weak faces (higher than usual: compensates noise).
+#   T_update      - threshold for updating the template. Must be >= T_match (hysteresis).
+#   T_merge       - threshold for merging identities in the merge pass (usually >= T_match).
+#   T_distinct    - distinctness ceiling for cannot-links: a co-occurring pair with
+#                   sim < T_distinct is considered reliably different people
+#                   (cannot-link + a calibration negative). Above it the pair is
+#                   ambiguous (twins/clones) and no constraint is built.
+# The values below are starting points; refine them with `calibrate`/`diagnose`.
+# -----------------------------------------------------------------------------
+[[kinds]]
+name = "generated"            # synthetic (diffusion generations): distances are compressed,
+                              # so thresholds are notably higher than for real photos.
+T_match = 0.78
+T_match_lowq = 0.80
+T_update = 0.82
+T_merge = 0.80
+T_distinct = 0.70
+
+[[kinds]]
+name = "real"                 # real photos: similarity spread is wider, thresholds lower.
+T_match = 0.50
+T_match_lowq = 0.62
+T_update = 0.60
+T_merge = 0.55
+T_distinct = 0.55
