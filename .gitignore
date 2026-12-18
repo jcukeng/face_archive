@@ -41,3 +41,4 @@ htmlcov/
 # work artefacts
 output/
 face_archive.db
+config.toml
