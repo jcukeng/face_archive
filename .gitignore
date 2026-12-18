@@ -37,3 +37,7 @@ htmlcov/
 *.log
 .env
 .env.local
+
+# work artefacts
+output/
+face_archive.db
